@@ -4,6 +4,7 @@
 
 #include "lib/crypto/fhe_context.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -70,6 +71,33 @@ absl::StatusOr<T> DeserializeBinaryObject(
   }
 }
 
+// Expands a degree-N vector across the ring's packed SIMD slots so that
+// OpenFHE's cyclic half-ring automorphisms wrap modulo RingParams::kDegree.
+std::vector<int64_t> ExpandToRingSlots(const std::vector<int64_t>& values,
+                                       const CryptoContext& crypto_context) {
+  const size_t deg = static_cast<size_t>(RingParams::kDegree);
+  std::vector<int64_t> block(deg, 0);
+  const size_t copy_len = std::min(deg, values.size());
+  for (size_t i = 0; i < copy_len; ++i) {
+    block[i] = values[i];
+  }
+
+  const size_t ring_dim =
+      crypto_context ? static_cast<size_t>(crypto_context->GetRingDimension())
+                     : 0;
+  // In power-of-2 cyclotomic BGV, PackedEncoding splits slots into two halves
+  // of size ring_dim / 2. Replicating across all ring_dim slots makes
+  // EvalRotate wrap cleanly modulo kDegree whenever (ring_dim / 2) % deg == 0.
+  if (ring_dim >= 2 * deg && ((ring_dim / 2) % deg == 0)) {
+    std::vector<int64_t> expanded(ring_dim);
+    for (size_t i = 0; i < ring_dim; ++i) {
+      expanded[i] = block[i % deg];
+    }
+    return expanded;
+  }
+  return block;
+}
+
 }  // namespace
 
 // Static factory methods
@@ -93,6 +121,19 @@ absl::StatusOr<FHEContext> FHEContext::CreateWithDepth(
     parameters.SetSecurityLevel(lbcrypto::HEStd_128_classic);
 
     CryptoContext cc = lbcrypto::GenCryptoContext(parameters);
+    const uint32_t min_ring_dim =
+        static_cast<uint32_t>(RingParams::kDegree) * 2U;
+    if (cc && cc->GetRingDimension() < min_ring_dim) {
+      // BGV PackedEncoding rotates each half-ring of size ring_dim / 2; bump
+      // ring_dim upward so (ring_dim / 2) >= kDegree and EvalRotate wraps mod
+      // kDegree across every slot.
+      uint32_t target_ring_dim = cc->GetRingDimension();
+      while (target_ring_dim < min_ring_dim) {
+        target_ring_dim *= 2U;
+      }
+      parameters.SetRingDim(target_ring_dim);
+      cc = lbcrypto::GenCryptoContext(parameters);
+    }
 
     cc->Enable(lbcrypto::PKE);
     cc->Enable(lbcrypto::KEYSWITCH);
@@ -148,6 +189,23 @@ absl::StatusOr<FHEKeyPair> FHEContext::GenerateKeyPair(
   }
 }
 
+absl::StatusOr<FHEKeyPair> FHEContext::GeneratePIRKeyPair() const {
+  if (!crypto_context_) {
+    return absl::FailedPreconditionError("Crypto context not initialized");
+  }
+
+  try {
+    KeyPair kp = crypto_context_->KeyGen();
+    if (multiplicative_depth_ > 0) {
+      crypto_context_->EvalMultKeyGen(kp.secretKey);
+    }
+    return FHEKeyPair{kp.publicKey, kp.secretKey};
+  } catch (const std::exception& e) {
+    return absl::InternalError(
+        absl::StrFormat("Failed to generate PIR key pair: %s", e.what()));
+  }
+}
+
 absl::StatusOr<Ciphertext> FHEContext::Encrypt(
     const std::vector<int64_t>& coefficients,
     const PublicKey& public_key) const {
@@ -167,8 +225,10 @@ absl::StatusOr<Ciphertext> FHEContext::Encrypt(
   }
 
   try {
-    // Create a packed plaintext from coefficients
-    Plaintext pt = crypto_context_->MakePackedPlaintext(coefficients);
+    // Replicate across cyclotomic ring slots so rotations wrap mod kDegree.
+    const std::vector<int64_t> packed_slots =
+        ExpandToRingSlots(coefficients, crypto_context_);
+    Plaintext pt = crypto_context_->MakePackedPlaintext(packed_slots);
     
     // Encrypt using the public key
     Ciphertext ct = crypto_context_->Encrypt(public_key, pt);
@@ -356,7 +416,9 @@ absl::StatusOr<Ciphertext> FHEContext::HomomorphicAddPlaintext(
   }
 
   try {
-    Plaintext pt = crypto_context_->MakePackedPlaintext(plaintext_slots);
+    const std::vector<int64_t> packed_slots =
+        ExpandToRingSlots(plaintext_slots, crypto_context_);
+    Plaintext pt = crypto_context_->MakePackedPlaintext(packed_slots);
     return crypto_context_->EvalAdd(ct, pt);
   } catch (const std::exception& e) {
     return absl::InternalError(
@@ -387,11 +449,124 @@ absl::StatusOr<Ciphertext> FHEContext::HomomorphicMultiplyPlaintext(
   }
 
   try {
-    Plaintext pt = crypto_context_->MakePackedPlaintext(plaintext_slots);
+    const std::vector<int64_t> packed_slots =
+        ExpandToRingSlots(plaintext_slots, crypto_context_);
+    Plaintext pt = crypto_context_->MakePackedPlaintext(packed_slots);
     return crypto_context_->EvalMult(ct, pt);
   } catch (const std::exception& e) {
     return absl::InternalError(absl::StrFormat(
         "Homomorphic plaintext multiplication failed: %s", e.what()));
+  }
+}
+
+absl::StatusOr<Ciphertext> FHEContext::EncryptRawSlots(
+    const std::vector<int64_t>& slots,
+    const PublicKey& public_key) const {
+  if (!crypto_context_) {
+    return absl::FailedPreconditionError("Crypto context not initialized");
+  }
+  if (!public_key) {
+    return absl::InvalidArgumentError("Public key is null");
+  }
+  if (slots.empty()) {
+    return absl::InvalidArgumentError("Slots cannot be empty");
+  }
+  const size_t cap = static_cast<size_t>(slot_capacity());
+  if (slots.size() > cap) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Too many raw slots: %zu (max: %zu)", slots.size(), cap));
+  }
+
+  try {
+    Plaintext pt = crypto_context_->MakePackedPlaintext(slots);
+    return crypto_context_->Encrypt(public_key, pt);
+  } catch (const std::exception& e) {
+    return absl::InternalError(
+        absl::StrFormat("Raw slot encryption failed: %s", e.what()));
+  }
+}
+
+absl::StatusOr<std::vector<int64_t>> FHEContext::DecryptRawSlots(
+    const Ciphertext& ciphertext,
+    const PrivateKey& private_key) const {
+  if (!crypto_context_) {
+    return absl::FailedPreconditionError("Crypto context not initialized");
+  }
+  if (!ciphertext || !private_key) {
+    return absl::InvalidArgumentError("Ciphertext or private key is null");
+  }
+
+  try {
+    Plaintext pt;
+    const lbcrypto::DecryptResult dec_res =
+        crypto_context_->Decrypt(private_key, ciphertext, &pt);
+    if (!pt || !dec_res.isValid) {
+      return absl::InternalError(
+          "Raw slot decryption failed: invalid plaintext or decrypt result");
+    }
+
+    std::vector<int64_t> result = pt->GetPackedValue();
+    const size_t cap = static_cast<size_t>(slot_capacity());
+    if (result.size() > cap) {
+      result.resize(cap);
+    }
+    return result;
+  } catch (const std::exception& e) {
+    return absl::InternalError(
+        absl::StrFormat("Raw slot decryption failed: %s", e.what()));
+  }
+}
+
+absl::StatusOr<Ciphertext> FHEContext::HomomorphicMultiplyRawPlaintext(
+    const Ciphertext& ct,
+    const std::vector<int64_t>& slots) const {
+  if (!crypto_context_) {
+    return absl::FailedPreconditionError("Crypto context not initialized");
+  }
+  if (multiplicative_depth_ < 1) {
+    return absl::FailedPreconditionError(
+        "HomomorphicMultiplyRawPlaintext requires multiplicative_depth >= 1");
+  }
+  if (!ct) {
+    return absl::InvalidArgumentError("Ciphertext is null");
+  }
+  if (slots.empty()) {
+    return absl::InvalidArgumentError("Raw slots cannot be empty");
+  }
+  const size_t cap = static_cast<size_t>(slot_capacity());
+  if (slots.size() > cap) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Too many raw slots: %zu (max: %zu)", slots.size(), cap));
+  }
+
+  try {
+    Plaintext pt = crypto_context_->MakePackedPlaintext(slots);
+    return crypto_context_->EvalMult(ct, pt);
+  } catch (const std::exception& e) {
+    return absl::InternalError(absl::StrFormat(
+        "Homomorphic raw plaintext multiplication failed: %s", e.what()));
+  }
+}
+
+absl::StatusOr<Ciphertext> FHEContext::HomomorphicMultiplyCiphertexts(
+    const Ciphertext& ct1,
+    const Ciphertext& ct2) const {
+  if (!crypto_context_) {
+    return absl::FailedPreconditionError("Crypto context not initialized");
+  }
+  if (multiplicative_depth_ < 1) {
+    return absl::FailedPreconditionError(
+        "HomomorphicMultiplyCiphertexts requires multiplicative_depth >= 1");
+  }
+  if (!ct1 || !ct2) {
+    return absl::InvalidArgumentError("Input ciphertext is null");
+  }
+
+  try {
+    return crypto_context_->EvalMult(ct1, ct2);
+  } catch (const std::exception& e) {
+    return absl::InternalError(absl::StrFormat(
+        "Homomorphic ciphertext multiplication failed: %s", e.what()));
   }
 }
 
@@ -415,6 +590,17 @@ absl::StatusOr<PublicKey> FHEContext::DeserializePublicKey(
     const std::string& bytes) const {
   return DeserializeBinaryObject<PublicKey>(
       bytes, crypto_context_, "PublicKey");
+}
+
+absl::StatusOr<std::string> FHEContext::SerializePrivateKey(
+    const PrivateKey& sk) const {
+  return SerializeBinaryObject(sk, crypto_context_, "PrivateKey");
+}
+
+absl::StatusOr<PrivateKey> FHEContext::DeserializePrivateKey(
+    const std::string& bytes) const {
+  return DeserializeBinaryObject<PrivateKey>(
+      bytes, crypto_context_, "PrivateKey");
 }
 
 // Accessors
