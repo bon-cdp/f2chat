@@ -17,8 +17,9 @@ cmake(
     name = "openfhe_cmake",
     lib_source = ":all_srcs",
     out_static_libs = [
-        "libOPENFHEcore_static.a",
         "libOPENFHEpke_static.a",
+        "libOPENFHEbinfhe_static.a",
+        "libOPENFHEcore_static.a",
     ],
     out_include_dir = "include/openfhe",
     deps = ["@cereal//:cereal"],
@@ -36,11 +37,20 @@ cmake(
         "MATHBACKEND": "4",
         "WITH_TCM": "OFF",
         "GIT_SUBMOD_AUTO": "OFF",  # Disable git submodule auto-download
-        # Enable C++ exceptions and disable strict warnings, add cereal include path
-        "CMAKE_CXX_FLAGS": "-fexceptions -Wno-unused-parameter -Wno-error -Wno-missing-field-initializers -I$$EXT_BUILD_DEPS$$/include",
+        # Enable C++ exceptions and disable strict warnings, add cereal include path.
+        # -Wno-error=extra: OpenFHE v1.2.1 hardcodes -Wall -Werror in its
+        # CMakeLists and appends it after these flags, so a blanket
+        # -Wno-error here loses the ordering. GCC 15 warns under -Wextra on
+        # its enum and int conditional expressions
+        # (bgvrns-parametergeneration.cpp:381, -Werror=extra). A per warning
+        # exemption survives a later blanket -Werror, so pin only -Wextra
+        # and leave every other warning fatal. Scoped to this vendored
+        # build only.
+        "CMAKE_CXX_FLAGS": "-fexceptions -Wno-unused-parameter -Wno-error -Wno-error=extra -Wno-missing-field-initializers -I$$EXT_BUILD_DEPS$$/include",
     },
     targets = [
         "OPENFHEcore_static",
+        "OPENFHEbinfhe_static",
         "OPENFHEpke_static",
     ],
     generate_crosstool_file = True,
@@ -52,6 +62,7 @@ cmake(
         set -e
         mkdir -p $$INSTALLDIR$$/lib
         cp lib/libOPENFHEcore_static.a $$INSTALLDIR$$/lib/
+        cp lib/libOPENFHEbinfhe_static.a $$INSTALLDIR$$/lib/
         cp lib/libOPENFHEpke_static.a $$INSTALLDIR$$/lib/
         
         # Create include structure - preserve subdirectories from src/core/include
